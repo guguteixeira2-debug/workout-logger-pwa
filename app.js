@@ -392,9 +392,6 @@ var app = (function () {
   var tempoInicioExercicio = null;
   var tempoInicioDescanso = null;
 
-  var wakeLockSentinel = null;
-  var wakeLockDesejado = false;
-
   var cronometroModalId = null;
 
   var calendarioAnoAtual = null;
@@ -427,64 +424,6 @@ var app = (function () {
 
     preview.innerText = est > 0 ? '1RM estimado: ' + est.toFixed(1) + ' kg' : '1RM estimado: --';
   }
-
-  // WAKE LOCK
-  function alternarTelaAtiva() {
-    if (wakeLockDesejado) {
-      wakeLockDesejado = false;
-      if (wakeLockSentinel) {
-        wakeLockSentinel.release().catch(function () {});
-      }
-      atualizarBotaoTelaAtiva(false);
-      return;
-    }
-
-    wakeLockDesejado = true;
-    solicitarWakeLock();
-  }
-
-  function solicitarWakeLock() {
-    if (!('wakeLock' in navigator)) {
-      alert('Seu navegador não suporta manter a tela ativa automaticamente. Ajuste isso nas configurações de tela do seu celular, se precisar.');
-      wakeLockDesejado = false;
-      return;
-    }
-
-    navigator.wakeLock.request('screen').then(function (sentinel) {
-      wakeLockSentinel = sentinel;
-      atualizarBotaoTelaAtiva(true);
-
-      sentinel.addEventListener('release', function () {
-        wakeLockSentinel = null;
-      });
-    }).catch(function (err) {
-      console.warn('Não foi possível manter a tela ativa:', err);
-      wakeLockDesejado = false;
-      atualizarBotaoTelaAtiva(false);
-      alert('Não foi possível manter a tela ativa neste momento (' + (err && err.message ? err.message : 'motivo desconhecido') + ').');
-    });
-  }
-
-  function atualizarBotaoTelaAtiva(ativo) {
-    var btn = document.getElementById('btn-tela-ativa');
-    if (!btn) return;
-    btn.innerText = ativo ? '✅ Tela ativa (toque para desligar)' : '🔒 Manter tela ativa durante o treino';
-    btn.classList.toggle('tela-ativa-ligada', ativo);
-  }
-
-  function liberarTelaAtiva() {
-    wakeLockDesejado = false;
-    if (wakeLockSentinel) {
-      wakeLockSentinel.release().catch(function () {});
-    }
-    atualizarBotaoTelaAtiva(false);
-  }
-
-  document.addEventListener('visibilitychange', function () {
-    if (wakeLockDesejado && document.visibilityState === 'visible' && !wakeLockSentinel) {
-      solicitarWakeLock();
-    }
-  });
 
   // CRONÔMETRO DE DESCANSO EM TELA CHEIA
   function abrirCronometroDescanso() {
@@ -559,11 +498,81 @@ var app = (function () {
     });
   }
 
+  /**
+   * FINALIZAÇÃO ANTECIPADA DO TREINO:
+   * Se houver séries já registradas no exercício atual, salva esse exercício antes
+   * de gerar e exibir o relatório do treino em andamento.
+   */
   function confirmarEncerrarTreino() {
-    var confirma = confirm("Deseja realmente finalizar o treino agora e ver o relatório?");
-    if (confirma) {
+    var temSeriesAtuais = estado.seriesExercicioAtual && estado.seriesExercicioAtual.length > 0;
+    var msg = temSeriesAtuais
+      ? "Você tem " + estado.seriesExercicioAtual.length + " série(s) registrada(s) no exercício atual.\n\nDeseja salvar esse exercício e encerrar o treino agora?"
+      : "Deseja realmente finalizar o treino agora e ver o relatório?";
+
+    if (!confirm(msg)) return;
+
+    if (!temSeriesAtuais) {
+      exibirRelatorioFinal();
+      return;
+    }
+
+    pararTimerExercicio();
+    pararTimerDescanso();
+
+    var exAtual = estado.exercicios[estado.indexExercicioAtual];
+    var tempoFormatado = formatarTempo(estado.tempoExercicioSegundos);
+    var seriesDoExercicio = estado.seriesExercicioAtual.slice();
+
+    var payload = {
+      idRegistro: gerarIdRegistro(),
+      treino: estado.rotinaAtual,
+      exercicio: exAtual.exercicio,
+      tempoExercicio: tempoFormatado,
+      series: seriesDoExercicio
+    };
+
+    var resumoLocal = {
+      volume: calcularVolumeExercicioCliente(seriesDoExercicio),
+      rpeMedio: calcularRpeMedioCliente(seriesDoExercicio),
+      maior1RM: calcularMaior1RMCliente(seriesDoExercicio)
+    };
+
+    function registrarEEncerrar(resumo) {
+      if (resumo && resumo.novosRecordes && resumo.novosRecordes.length > 0) {
+        mostrarAvisoRecorde(exAtual.exercicio, resumo.novosRecordes);
+      }
+      estado.resumoExerciciosFinalizados.push({
+        exercicio: exAtual.exercicio,
+        seriesCount: seriesDoExercicio.length,
+        volume: resumo.volume,
+        rpeMedio: resumo.rpeMedio,
+        maior1RM: resumo.maior1RM,
+        seriesData: seriesDoExercicio
+      });
+      estado.seriesExercicioAtual = [];
+      estado.indexExercicioAtual++;
+      salvarSessao();
       exibirRelatorioFinal();
     }
+
+    if (!navigator.onLine) {
+      FilaOffline.enfileirar('exercicio', payload);
+      registrarEEncerrar(resumoLocal);
+      return;
+    }
+
+    mostrarLoading('Salvando exercício atual antes de encerrar...');
+    apiPost('salvarExercicioCompleto', payload)
+      .then(function (resumoServidor) {
+        ocultarLoading();
+        registrarEEncerrar(resumoServidor || resumoLocal);
+      })
+      .catch(function (err) {
+        ocultarLoading();
+        console.warn('Falha ao salvar exercício online ao encerrar antecipadamente, enfileirando:', err);
+        FilaOffline.enfileirar('exercicio', payload);
+        registrarEEncerrar(resumoLocal);
+      });
   }
 
   // INICIALIZAÇÃO
@@ -717,7 +726,6 @@ var app = (function () {
       pararTimerTreino();
       pararTimerExercicio();
       pararTimerDescanso();
-      liberarTelaAtiva();
       SessaoCache.limpar();
       relatorioPendente = false;
 
@@ -1022,7 +1030,11 @@ var app = (function () {
     var restantes = ex.seriesAlvo - seriesFeitas;
     if (restantes < 0) restantes = 0;
 
-    document.getElementById('series-restantes-display').innerText = restantes;
+    var alvoEl = document.getElementById('ex-series-alvo');
+    if (alvoEl) alvoEl.innerText = ex.seriesAlvo;
+
+    var restantesEl = document.getElementById('series-restantes-display');
+    if (restantesEl) restantesEl.innerText = restantes;
 
     var proximoExNode = document.getElementById('proximo-exercicio-display');
     if (estado.indexExercicioAtual + 1 < estado.exercicios.length) {
@@ -1051,7 +1063,12 @@ var app = (function () {
     }
 
     var serieAtualNum = estado.seriesExercicioAtual.length + 1;
-    var html = faixaRecorde + '<div style="font-size:0.75rem; color:var(--primary); margin-bottom:6px; font-weight:600;">DATA: ' + escaparHtml(historico.data) + '</div>';
+    var infoTempo = historico.tempoExercicio
+      ? ' · <span style="color:var(--text-muted); font-weight:500;">⏱️ Tempo: ' + escaparHtml(historico.tempoExercicio) + '</span>'
+      : '';
+    var html = faixaRecorde +
+      '<div style="font-size:0.75rem; color:var(--primary); margin-bottom:6px; font-weight:600;">DATA: ' +
+      escaparHtml(historico.data) + infoTempo + '</div>';
 
     historico.series.forEach(function (s) {
       var obsText = s.observacao ? ' <span style="color:var(--text-muted);">(' + escaparHtml(s.observacao) + ')</span>' : '';
@@ -1556,6 +1573,9 @@ var app = (function () {
     var horarioInicioEl = document.getElementById('horario-inicio-display');
     if (horarioInicioEl) horarioInicioEl.classList.add('hidden');
 
+    var tempoDescansoHeaderEl = document.getElementById('tempo-descanso-header');
+    if (tempoDescansoHeaderEl) tempoDescansoHeaderEl.classList.add('hidden');
+
     var tempoTotalStr = formatarTempo(estado.tempoTreinoSegundos);
     var cargaTotal = 0;
     var somaRpeGeral = 0;
@@ -1652,7 +1672,6 @@ var app = (function () {
       relatorioPendente = false;
       WorkoutCache.limpar();
       SessaoCache.limpar();
-      liberarTelaAtiva();
 
       document.getElementById('timer-display').classList.add('hidden');
       document.getElementById('app-title').innerText = "Workout Logger";
@@ -1729,7 +1748,6 @@ var app = (function () {
     escolherRotina: escolherRotina,
     confirmarInicioTreino: confirmarInicioTreino,
     atualizarPreview1RM: atualizarPreview1RM,
-    alternarTelaAtiva: alternarTelaAtiva,
     abrirCronometroDescanso: abrirCronometroDescanso,
     fecharCronometroDescanso: fecharCronometroDescanso,
     selecionarMotivacao: selecionarMotivacao,
