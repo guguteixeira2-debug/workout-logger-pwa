@@ -575,9 +575,7 @@ var app = (function () {
     if (sessao && sessao.rotinaAtual && sessao.exercicios && sessao.exercicios.length > 0) {
       var minutosAtras = Math.max(0, Math.floor((Date.now() - sessao.timestamp) / 60000));
       var continuar = confirm(
-        'Encontramos um treino em andamento: "' + sessao.rotinaAtual + '" (última atividade há ' + minutosAtras + ' min).
-
-Deseja continuar de onde parou?'
+        'Encontramos um treino em andamento: "' + sessao.rotinaAtual + '" (última atividade há ' + minutosAtras + ' min).\n\nDeseja continuar de onde parou?'
       );
 
       if (continuar) {
